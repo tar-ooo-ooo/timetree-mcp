@@ -1,6 +1,7 @@
 import json
 
 from mcp.server import MCPServer
+from mcp.types import ToolAnnotations
 
 from .client import TimeTreeClient
 
@@ -26,9 +27,21 @@ def create_calendar(name: str, purpose: str = "private") -> str:
 
 
 @mcp.tool()
-def delete_calendar(calendar_id: str, confirmation_name: str) -> str:
-    """移除目前帳號的行事曆；共享行事曆可能只是讓目前帳號離開。先說明行程可能無法復原並取得明確同意，再原樣傳入確認過的完整名稱。"""
-    return _json(client.delete_calendar(calendar_id, confirmation_name))
+def prepare_calendar_deletion(calendar_id: str) -> str:
+    """準備刪除指定行事曆並回傳 5 分鐘有效的一次性確認碼；不會刪除。先告知使用者行事曆名稱與影響，再等待明確同意。"""
+    return _json(client.prepare_calendar_deletion(calendar_id))
+
+
+@mcp.tool()
+def cancel_calendar_deletion(calendar_id: str, confirmation_token: str) -> str:
+    """使用者拒絕或取消刪除時，立即讓該行事曆的一次性確認碼失效。"""
+    return _json(client.cancel_calendar_deletion(calendar_id, confirmation_token))
+
+
+@mcp.tool(annotations=ToolAnnotations(destructive_hint=True))
+def delete_calendar(calendar_id: str, confirmation_token: str) -> str:
+    """移除目前帳號的行事曆。只有使用者明確同意後，才用 prepare_calendar_deletion 回傳的一次性確認碼呼叫。"""
+    return _json(client.delete_calendar(calendar_id, confirmation_token))
 
 
 @mcp.tool()
@@ -104,7 +117,7 @@ def update_event(
     url: str | None = None,
     label_name: str | None = None,
 ) -> str:
-    """修改指定 TimeTree 事件；只更新提供的欄位。更改標籤前先列出標籤並詢問使用者。"""
+    """修改指定 TimeTree 事件；只更新提供的欄位。更改標籤前先詢問使用者；修改為全天事件時需提供起訖時間與 UTC 時區。"""
     return _json(
         client.update_event(
             calendar_id,
@@ -121,6 +134,12 @@ def update_event(
             label_name,
         )
     )
+
+
+@mcp.tool(annotations=ToolAnnotations(destructive_hint=True))
+def delete_event(calendar_id: str, event_uuid: str) -> str:
+    """刪除指定事件。呼叫前先列出事件，向使用者確認標題與時間，取得明確同意後再刪除。"""
+    return _json(client.delete_event(calendar_id, event_uuid))
 
 
 def main() -> None:

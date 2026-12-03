@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import secrets
 import threading
 import time
 from http.client import HTTPException
@@ -18,6 +19,7 @@ BASE_URL = "https://timetreeapp.com"
 SESSION_COOKIE = "_session_id"
 TIMETREEA = "web/2.1.0/zh-TW"
 MAX_EVENT_PAGES = 200
+CALENDAR_DELETE_CONFIRMATION_TTL = 300
 CALENDAR_PURPOSES = {
     "family", "private", "lover", "work", "friend", "work_schedule",
     "lesson", "school_event", "circle", "hobby", "other",
@@ -59,6 +61,7 @@ class TimeTreeClient:
         self.opener = build_opener()
         self.csrf_token: str | None = None
         self.lock = threading.RLock()
+        self._pending_calendar_deletions: dict[str, tuple[str, str, float]] = {}
 
     def login(self) -> None:
         with self.lock:
@@ -224,7 +227,11 @@ class TimeTreeClient:
         if not isinstance(calendars, list):
             raise TimeTreeError("TimeTree 沒有回傳行事曆清單。")
         return [
-            {key: calendar[key] for key in ("id", "name") if key in calendar}
+            {
+                key: str(calendar[key]) if key == "id" else calendar[key]
+                for key in ("id", "name")
+                if key in calendar
+            }
             for calendar in calendars
             if isinstance(calendar, dict) and not calendar.get("deactivated_at")
         ]
@@ -242,11 +249,20 @@ class TimeTreeClient:
             "POST", "/api/v2/calendars", body={"name": name, "purpose": purpose}
         )
         calendar = response.get("calendar") if isinstance(response, dict) else None
-        if not isinstance(calendar, dict) or "id" not in calendar or "name" not in calendar:
+        if (
+            not isinstance(calendar, dict)
+            or "id" not in calendar
+            or not isinstance(calendar.get("name"), str)
+        ):
             raise TimeTreeError("TimeTree 未回傳新增的行事曆資料；請重新列出行事曆確認。")
-        return {key: calendar[key] for key in ("id", "name")}
+        calendar_id = calendar["id"]
+        if isinstance(calendar_id, bool) or not isinstance(calendar_id, (int, str)):
+            raise TimeTreeError("TimeTree 回傳的行事曆 ID 格式無效。")
+        calendar_id = str(calendar_id)
+        self._validate_id(calendar_id, "calendar_id")
+        return {"id": calendar_id, "name": calendar["name"]}
 
-    def delete_calendar(self, calendar_id: str, confirmation_name: str) -> dict:
+    def prepare_calendar_deletion(self, calendar_id: str) -> dict:
         self._validate_id(calendar_id, "calendar_id")
         calendar = next(
             (
@@ -259,12 +275,63 @@ class TimeTreeClient:
         if calendar is None:
             raise TimeTreeError("找不到指定的行事曆；請重新列出行事曆。")
         name = calendar.get("name")
-        if not isinstance(name, str) or confirmation_name != name:
-            raise TimeTreeError("刪除前須取得使用者明確同意，並傳入完全相同的行事曆名稱。")
+        if not isinstance(name, str):
+            raise TimeTreeError("行事曆名稱無效；請重新列出行事曆。")
+        now = time.monotonic()
+        with self.lock:
+            self._pending_calendar_deletions = {
+                token: pending
+                for token, pending in self._pending_calendar_deletions.items()
+                if pending[2] > now
+            }
+            confirmation_token = secrets.token_urlsafe(24)
+            self._pending_calendar_deletions[confirmation_token] = (
+                calendar_id,
+                name,
+                now + CALENDAR_DELETE_CONFIRMATION_TTL,
+            )
+        return {
+            "calendar_id": calendar_id,
+            "calendar_name": name,
+            "confirmation_token": confirmation_token,
+            "expires_in_seconds": CALENDAR_DELETE_CONFIRMATION_TTL,
+        }
+
+    def delete_calendar(self, calendar_id: str, confirmation_token: str) -> dict:
+        self._validate_id(calendar_id, "calendar_id")
+        if not isinstance(confirmation_token, str) or not confirmation_token:
+            raise TimeTreeError("請先準備刪除並傳入有效的一次性確認碼。")
+        with self.lock:
+            pending = self._pending_calendar_deletions.pop(confirmation_token, None)
+        if pending is None or pending[0] != calendar_id or pending[2] <= time.monotonic():
+            raise TimeTreeError("刪除確認碼無效、已過期或不屬於此行事曆；請重新準備。")
+        calendar = next(
+            (
+                item
+                for item in self.list_calendars()
+                if str(item.get("id")) == calendar_id
+            ),
+            None,
+        )
+        if calendar is None or calendar.get("name") != pending[1]:
+            raise TimeTreeError("行事曆已不存在或名稱已變更；請重新列出並準備刪除。")
         self._request("DELETE", f"/api/v1/calendar/{calendar_id}/user")
         if any(str(item.get("id")) == calendar_id for item in self.list_calendars()):
             raise TimeTreeError("TimeTree 未將此行事曆從目前帳號移除。")
-        return {"success": True, "name": name}
+        return {"success": True, "name": pending[1]}
+
+    def cancel_calendar_deletion(
+        self, calendar_id: str, confirmation_token: str
+    ) -> dict:
+        self._validate_id(calendar_id, "calendar_id")
+        if not isinstance(confirmation_token, str) or not confirmation_token:
+            raise TimeTreeError("請傳入有效的刪除確認碼。")
+        with self.lock:
+            pending = self._pending_calendar_deletions.get(confirmation_token)
+            if pending is None or pending[0] != calendar_id:
+                raise TimeTreeError("刪除確認碼無效或不屬於此行事曆。")
+            self._pending_calendar_deletions.pop(confirmation_token)
+        return {"success": True, "cancelled": True, "name": pending[1]}
 
     def list_event_labels(self, calendar_id: str) -> list[str]:
         self._validate_id(calendar_id, "calendar_id")
@@ -363,7 +430,10 @@ class TimeTreeClient:
             searchable = " ".join(str(event.get(key) or "") for key in ("title", "note", "location"))
             if needle and needle not in searchable.casefold():
                 continue
-            matched.append({key: event[key] for key in EVENT_FIELDS if key in event})
+            fields = {key: event[key] for key in EVENT_FIELDS if key in event}
+            if fields.get("calendar_id") is not None:
+                fields["calendar_id"] = str(fields["calendar_id"])
+            matched.append(fields)
 
         matched.sort(key=lambda event: event.get("start_at", 0))
         return {"total": len(matched), "truncated": len(matched) > limit, "events": matched[:limit]}
@@ -382,7 +452,13 @@ class TimeTreeClient:
             "editor_id", "attachment", "created_at", "updated_at",
         )
         return [
-            {key: activity[key] for key in fields if key in activity}
+            {
+                key: str(activity[key])
+                if key == "calendar_id" and activity[key] is not None
+                else activity[key]
+                for key in fields
+                if key in activity
+            }
             for activity in activities
             if isinstance(activity, dict)
         ]
@@ -488,12 +564,38 @@ class TimeTreeClient:
             raise TimeTreeError("修改時間時，請同時提供 start_at 和 end_at。")
         if ("start_timezone" in event) != ("end_timezone" in event):
             raise TimeTreeError("修改時區時，請同時提供 start_timezone 和 end_timezone。")
+        if event.get("all_day") is True and (
+            not all(
+                key in event
+                for key in (
+                    "start_at",
+                    "end_at",
+                    "start_timezone",
+                    "end_timezone",
+                )
+            )
+            or event["start_timezone"] != "UTC"
+            or event["end_timezone"] != "UTC"
+        ):
+            raise TimeTreeError(
+                "修改為全天事件時，請同時提供起訖時間及 UTC 時區。"
+            )
         response = self._request(
             "PUT",
             f"/api/v1/calendar/{calendar_id}/event/{event_uuid}",
             body=event,
         )
         return self._event_write_result(response)
+
+    def delete_event(self, calendar_id: str, event_uuid: str) -> dict:
+        self._validate_id(calendar_id, "calendar_id")
+        self._validate_id(event_uuid, "event_uuid")
+        response = self._request(
+            "DELETE", f"/api/v1/calendar/{calendar_id}/event/{event_uuid}"
+        )
+        if isinstance(response, dict) and response.get("error"):
+            raise TimeTreeError("TimeTree 拒絕了事件刪除要求。")
+        return {"success": True, "event_uuid": event_uuid}
 
     def _label_id_for_name(self, calendar_id: str, label_name: str) -> int:
         if not isinstance(label_name, str) or not label_name.strip():
@@ -543,6 +645,8 @@ class TimeTreeClient:
             if isinstance(event, dict):
                 fields = {key: event[key] for key in EVENT_FIELDS if key in event}
                 if fields:
+                    if fields.get("calendar_id") is not None:
+                        fields["calendar_id"] = str(fields["calendar_id"])
                     return {"success": True, "event": fields}
         return {"success": True, "response": response}
 
