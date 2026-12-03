@@ -20,6 +20,24 @@ def list_calendars() -> str:
 
 
 @mcp.tool()
+def create_calendar(name: str, purpose: str = "private") -> str:
+    """新增行事曆；用途可選 family、private、lover、work、friend、work_schedule、lesson、school_event、circle、hobby、other，預設 private。"""
+    return _json(client.create_calendar(name, purpose))
+
+
+@mcp.tool()
+def delete_calendar(calendar_id: str, confirmation_name: str) -> str:
+    """移除目前帳號的行事曆；共享行事曆可能只是讓目前帳號離開。先說明行程可能無法復原並取得明確同意，再原樣傳入確認過的完整名稱。"""
+    return _json(client.delete_calendar(calendar_id, confirmation_name))
+
+
+@mcp.tool()
+def list_event_labels(calendar_id: str) -> str:
+    """列出指定行事曆有名稱的標籤；新增或改標籤前先向使用者詢問要用哪個名稱。"""
+    return _json(client.list_event_labels(calendar_id))
+
+
+@mcp.tool()
 def list_events(
     calendar_id: str,
     start_after: int | None = None,
@@ -37,6 +55,72 @@ def list_events(
 def list_event_activities(calendar_id: str, event_uuid: str) -> str:
     """列出事件的活動紀錄與留言。"""
     return _json(client.list_event_activities(calendar_id, event_uuid))
+
+
+@mcp.tool()
+def create_event(
+    calendar_id: str,
+    title: str,
+    start_at: int,
+    start_timezone: str,
+    end_at: int,
+    end_timezone: str,
+    label_name: str,
+    all_day: bool = False,
+    note: str | None = None,
+    location: str | None = None,
+    url: str | None = None,
+) -> str:
+    """新增事件並直接寫入；時間用 Unix 毫秒，全天事件用 UTC。呼叫前先列標籤並詢問使用者，傳入其選定的名稱。"""
+    return _json(
+        client.create_event(
+            calendar_id,
+            title,
+            start_at,
+            start_timezone,
+            end_at,
+            end_timezone,
+            label_name,
+            all_day,
+            note,
+            location,
+            url,
+        )
+    )
+
+
+@mcp.tool()
+def update_event(
+    calendar_id: str,
+    event_uuid: str,
+    title: str | None = None,
+    start_at: int | None = None,
+    start_timezone: str | None = None,
+    end_at: int | None = None,
+    end_timezone: str | None = None,
+    all_day: bool | None = None,
+    note: str | None = None,
+    location: str | None = None,
+    url: str | None = None,
+    label_name: str | None = None,
+) -> str:
+    """修改指定 TimeTree 事件；只更新提供的欄位。更改標籤前先列出標籤並詢問使用者。"""
+    return _json(
+        client.update_event(
+            calendar_id,
+            event_uuid,
+            title,
+            start_at,
+            start_timezone,
+            end_at,
+            end_timezone,
+            all_day,
+            note,
+            location,
+            url,
+            label_name,
+        )
+    )
 
 
 def main() -> None:

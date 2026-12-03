@@ -18,6 +18,10 @@ BASE_URL = "https://timetreeapp.com"
 SESSION_COOKIE = "_session_id"
 TIMETREEA = "web/2.1.0/zh-TW"
 MAX_EVENT_PAGES = 200
+CALENDAR_PURPOSES = {
+    "family", "private", "lover", "work", "friend", "work_schedule",
+    "lesson", "school_event", "circle", "hobby", "other",
+}
 EVENT_FIELDS = (
     "uuid", "calendar_id", "title", "all_day", "start_at", "start_timezone",
     "end_at", "end_timezone", "category", "label_id", "location", "url",
@@ -187,19 +191,32 @@ class TimeTreeClient:
         if isinstance(page, str):
             self.csrf_token = self._extract_csrf(page)
 
-    def _request(self, method: str, path: str, query: dict | None = None) -> dict | list | str | None:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        query: dict | None = None,
+        *,
+        body: dict | None = None,
+    ) -> dict | list | str | None:
         if query:
             path = f"{path}?{urlencode(query)}"
         with self.lock:
             if not self._has_session():
                 self._login()
+            if method.upper() in {"POST", "PUT", "PATCH", "DELETE"} and not self.csrf_token:
+                self._refresh_csrf()
+                if not self.csrf_token:
+                    raise TimeTreeError("無法取得 TimeTree CSRF token，已停止寫入。")
             try:
-                return self._raw_request(method, path)
+                return self._raw_request(method, path, body)
             except _APIError as error:
                 if not error.auth_expired:
                     raise
                 self._login(force=True)
-                return self._raw_request(method, path)
+                if method.upper() in {"POST", "PUT", "PATCH", "DELETE"} and not self.csrf_token:
+                    raise TimeTreeError("重新登入後無法取得 TimeTree CSRF token，已停止寫入。")
+                return self._raw_request(method, path, body)
 
     def list_calendars(self) -> list[dict]:
         response = self._request("GET", "/api/v2/calendars")
@@ -211,6 +228,77 @@ class TimeTreeClient:
             for calendar in calendars
             if isinstance(calendar, dict) and not calendar.get("deactivated_at")
         ]
+
+    def create_calendar(self, name: str, purpose: str = "private") -> dict:
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or len(name.encode("utf-16-le")) // 2 > 20
+        ):
+            raise TimeTreeError("行事曆名稱不可空白，且最多 20 個字元。")
+        if not isinstance(purpose, str) or purpose not in CALENDAR_PURPOSES:
+            raise TimeTreeError("行事曆用途無效；請使用 TimeTree 提供的用途選項。")
+        response = self._request(
+            "POST", "/api/v2/calendars", body={"name": name, "purpose": purpose}
+        )
+        calendar = response.get("calendar") if isinstance(response, dict) else None
+        if not isinstance(calendar, dict) or "id" not in calendar or "name" not in calendar:
+            raise TimeTreeError("TimeTree 未回傳新增的行事曆資料；請重新列出行事曆確認。")
+        return {key: calendar[key] for key in ("id", "name")}
+
+    def delete_calendar(self, calendar_id: str, confirmation_name: str) -> dict:
+        self._validate_id(calendar_id, "calendar_id")
+        calendar = next(
+            (
+                item
+                for item in self.list_calendars()
+                if str(item.get("id")) == calendar_id
+            ),
+            None,
+        )
+        if calendar is None:
+            raise TimeTreeError("找不到指定的行事曆；請重新列出行事曆。")
+        name = calendar.get("name")
+        if not isinstance(name, str) or confirmation_name != name:
+            raise TimeTreeError("刪除前須取得使用者明確同意，並傳入完全相同的行事曆名稱。")
+        self._request("DELETE", f"/api/v1/calendar/{calendar_id}/user")
+        if any(str(item.get("id")) == calendar_id for item in self.list_calendars()):
+            raise TimeTreeError("TimeTree 未將此行事曆從目前帳號移除。")
+        return {"success": True, "name": name}
+
+    def list_event_labels(self, calendar_id: str) -> list[str]:
+        self._validate_id(calendar_id, "calendar_id")
+        return [label["name"] for label in self._calendar_labels(calendar_id)]
+
+    def _calendar_labels(self, calendar_id: str) -> list[dict]:
+        response = self._request("GET", f"/api/v1/calendar/{calendar_id}/labels")
+        labels = response.get("calendar_labels") if isinstance(response, dict) else None
+        if not isinstance(labels, list):
+            raise TimeTreeError("TimeTree 沒有回傳行事曆標籤。")
+
+        result = []
+        for label in labels:
+            if not isinstance(label, dict) or label.get("deactivated_at"):
+                continue
+            label_id = label.get("id")
+            if isinstance(label_id, bool) or not isinstance(label_id, int):
+                continue
+            name = label.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            result.append(
+                {
+                    "id": label_id,
+                    "name": name.strip(),
+                    "order": label.get("order"),
+                }
+            )
+        result.sort(
+            key=lambda label: label["order"]
+            if isinstance(label["order"], int) and not isinstance(label["order"], bool)
+            else label["id"]
+        )
+        return result
 
     def list_events(
         self,
@@ -299,7 +387,168 @@ class TimeTreeClient:
             if isinstance(activity, dict)
         ]
 
+    def create_event(
+        self,
+        calendar_id: str,
+        title: str,
+        start_at: int,
+        start_timezone: str,
+        end_at: int,
+        end_timezone: str,
+        label_name: str,
+        all_day: bool = False,
+        note: str | None = None,
+        location: str | None = None,
+        url: str | None = None,
+    ) -> dict:
+        self._validate_id(calendar_id, "calendar_id")
+        self._validate_event_fields(
+            title=title,
+            start_at=start_at,
+            end_at=end_at,
+            start_timezone=start_timezone,
+            end_timezone=end_timezone,
+            all_day=all_day,
+            note=note,
+            location=location,
+            url=url,
+        )
+        label_id = self._label_id_for_name(calendar_id, label_name)
+        if all_day:
+            if start_timezone != "UTC" or end_timezone != "UTC":
+                raise TimeTreeError("TimeTree 全天事件使用 UTC 時區。")
+
+        user_response = self._request("GET", "/api/v1/user")
+        user = user_response.get("user") if isinstance(user_response, dict) else None
+        user_id = user.get("id") if isinstance(user, dict) else None
+        if isinstance(user_id, bool) or not isinstance(user_id, int):
+            raise TimeTreeError("無法取得新增事件所需的目前帳號資料。")
+
+        event = {
+            "title": title,
+            "start_at": start_at,
+            "start_timezone": start_timezone,
+            "end_at": end_at,
+            "end_timezone": end_timezone,
+            "all_day": all_day,
+            "label_id": label_id,
+            "note": note or "",
+            "location": location or "",
+            "attendees": [user_id],
+            "recurrences": [],
+            "alerts": [],
+            "attachment": {"virtual_user_attendees": []},
+            "category": 1,
+        }
+        if url is not None:
+            event["url"] = url
+        response = self._request(
+            "POST", f"/api/v1/calendar/{calendar_id}/event", body=event
+        )
+        return self._event_write_result(response)
+
+    def update_event(
+        self,
+        calendar_id: str,
+        event_uuid: str,
+        title: str | None = None,
+        start_at: int | None = None,
+        start_timezone: str | None = None,
+        end_at: int | None = None,
+        end_timezone: str | None = None,
+        all_day: bool | None = None,
+        note: str | None = None,
+        location: str | None = None,
+        url: str | None = None,
+        label_name: str | None = None,
+    ) -> dict:
+        self._validate_id(calendar_id, "calendar_id")
+        self._validate_id(event_uuid, "event_uuid")
+        event = {
+            key: value
+            for key, value in {
+                "title": title,
+                "start_at": start_at,
+                "start_timezone": start_timezone,
+                "end_at": end_at,
+                "end_timezone": end_timezone,
+                "all_day": all_day,
+                "note": note,
+                "location": location,
+                "url": url,
+            }.items()
+            if value is not None
+        }
+        if not event and label_name is None:
+            raise TimeTreeError("至少提供一個要修改的欄位。")
+        self._validate_event_fields(**event)
+        if label_name is not None:
+            event["label_id"] = self._label_id_for_name(calendar_id, label_name)
+        if ("start_at" in event) != ("end_at" in event):
+            raise TimeTreeError("修改時間時，請同時提供 start_at 和 end_at。")
+        if ("start_timezone" in event) != ("end_timezone" in event):
+            raise TimeTreeError("修改時區時，請同時提供 start_timezone 和 end_timezone。")
+        response = self._request(
+            "PUT",
+            f"/api/v1/calendar/{calendar_id}/event/{event_uuid}",
+            body=event,
+        )
+        return self._event_write_result(response)
+
+    def _label_id_for_name(self, calendar_id: str, label_name: str) -> int:
+        if not isinstance(label_name, str) or not label_name.strip():
+            raise TimeTreeError("請先列出標籤並傳入使用者選定的標籤名稱。")
+        matching = [
+            label["id"]
+            for label in self._calendar_labels(calendar_id)
+            if label["name"].casefold() == label_name.strip().casefold()
+        ]
+        if len(matching) != 1:
+            raise TimeTreeError("標籤名稱不存在或不唯一；請重新列出標籤並詢問使用者。")
+        return matching[0]
+
+    @staticmethod
+    def _validate_event_fields(**fields: object) -> None:
+        title = fields.get("title")
+        if title is not None and (not isinstance(title, str) or not title.strip()):
+            raise TimeTreeError("title 不可為空。")
+        for name in ("start_at", "end_at"):
+            value = fields.get(name)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+                raise TimeTreeError(f"{name} 必須是 Unix 毫秒時間戳。")
+        all_day_value = fields.get("all_day")
+        if all_day_value is not None and not isinstance(all_day_value, bool):
+            raise TimeTreeError("all_day 必須是布林值。")
+        start_at = fields.get("start_at")
+        end_at = fields.get("end_at")
+        if start_at is not None and end_at is not None and (
+            start_at > end_at or (start_at == end_at and all_day_value is False)
+        ):
+            raise TimeTreeError("時間範圍無效；全天事件可使用相同的起訖時間戳。")
+        for name in ("start_timezone", "end_timezone"):
+            value = fields.get(name)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise TimeTreeError(f"{name} 不可為空。")
+        for name in ("note", "location", "url"):
+            value = fields.get(name)
+            if value is not None and not isinstance(value, str):
+                raise TimeTreeError(f"{name} 必須是文字。")
+
+    @staticmethod
+    def _event_write_result(response: dict | list | str | None) -> dict:
+        if isinstance(response, dict):
+            if response.get("error"):
+                raise TimeTreeError("TimeTree 拒絕了事件寫入要求。")
+            event = response.get("event", response)
+            if isinstance(event, dict):
+                fields = {key: event[key] for key in EVENT_FIELDS if key in event}
+                if fields:
+                    return {"success": True, "event": fields}
+        return {"success": True, "response": response}
+
     @staticmethod
     def _validate_id(value: str, name: str) -> None:
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        if not isinstance(value, str) or not re.fullmatch(
+            r"[A-Za-z0-9_-]+", value
+        ):
             raise TimeTreeError(f"{name} 格式無效。")
