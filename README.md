@@ -15,7 +15,7 @@ TimeTree 網頁 API 沒有公開文件，登入流程或端點變動時，本 MC
 
 ```sh
 uvx --from git+https://github.com/tar-ooo-ooo/timetree-mcp timetree-mcp-setup
-codex mcp add timetree -- uvx --from git+https://github.com/tar-ooo-ooo/timetree-mcp timetree-mcp
+codex mcp add timetree-mcp -- uvx --from git+https://github.com/tar-ooo-ooo/timetree-mcp timetree-mcp
 ```
 
 `timetree-mcp-setup` 會把帳密與登入工作階段存至本機設定目錄的 `timetree-mcp/credentials.json`，POSIX 系統限制為目前使用者可讀寫。憑證不會放入 GitHub 套件或 Codex MCP 設定。設定檔是本機明文檔案；需要更換帳密時執行：
