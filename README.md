@@ -19,8 +19,9 @@ codex mcp add timetree-mcp -- uvx --from git+https://github.com/tar-ooo-ooo/time
 | `cancel_calendar_deletion` | 取消刪除並讓確認碼失效。 |
 | `delete_calendar` | 將目前帳號從指定行事曆移除；需先取得使用者明確同意。 |
 | `list_event_labels` | 列出指定行事曆的標籤名稱。 |
+| `list_calendar_members` | 列出指定行事曆的成員，供使用者選擇活動參加者。 |
 | `list_events` | 依行事曆、日期範圍或關鍵字查詢行程。 |
 | `list_event_activities` | 查詢指定行程的活動紀錄與留言。 |
-| `create_event` | 新增行程。 |
+| `create_event` | 新增行程，可指定參加者。 |
 | `update_event` | 修改指定行程。 |
 | `delete_event` | 刪除指定行程；需先取得使用者明確同意。 |

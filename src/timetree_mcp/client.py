@@ -337,6 +337,28 @@ class TimeTreeClient:
         self._validate_id(calendar_id, "calendar_id")
         return [label["name"] for label in self._calendar_labels(calendar_id)]
 
+    def list_calendar_members(self, calendar_id: str) -> list[dict]:
+        self._validate_id(calendar_id, "calendar_id")
+        response = self._request("GET", f"/api/v2/calendars/{calendar_id}/users")
+        members = response.get("calendar_users") if isinstance(response, dict) else None
+        if not isinstance(members, list):
+            raise TimeTreeError("TimeTree 沒有回傳行事曆成員清單。")
+        result = []
+        for member in members:
+            if not isinstance(member, dict) or member.get("deactivated_at"):
+                continue
+            user_id = member.get("user_id")
+            name = member.get("name")
+            if (
+                isinstance(user_id, bool)
+                or not isinstance(user_id, int)
+                or not isinstance(name, str)
+                or not name.strip()
+            ):
+                raise TimeTreeError("TimeTree 回傳的行事曆成員資料格式無效。")
+            result.append({"user_id": user_id, "name": name})
+        return result
+
     def _calendar_labels(self, calendar_id: str) -> list[dict]:
         response = self._request("GET", f"/api/v1/calendar/{calendar_id}/labels")
         labels = response.get("calendar_labels") if isinstance(response, dict) else None
@@ -476,6 +498,7 @@ class TimeTreeClient:
         note: str | None = None,
         location: str | None = None,
         url: str | None = None,
+        attendee_user_ids: list[int] | None = None,
     ) -> dict:
         self._validate_id(calendar_id, "calendar_id")
         self._validate_event_fields(
@@ -494,11 +517,26 @@ class TimeTreeClient:
             if start_timezone != "UTC" or end_timezone != "UTC":
                 raise TimeTreeError("TimeTree 全天事件使用 UTC 時區。")
 
-        user_response = self._request("GET", "/api/v1/user")
-        user = user_response.get("user") if isinstance(user_response, dict) else None
-        user_id = user.get("id") if isinstance(user, dict) else None
-        if isinstance(user_id, bool) or not isinstance(user_id, int):
-            raise TimeTreeError("無法取得新增事件所需的目前帳號資料。")
+        if attendee_user_ids is None:
+            user_response = self._request("GET", "/api/v1/user")
+            user = user_response.get("user") if isinstance(user_response, dict) else None
+            user_id = user.get("id") if isinstance(user, dict) else None
+            if isinstance(user_id, bool) or not isinstance(user_id, int):
+                raise TimeTreeError("無法取得新增事件所需的目前帳號資料。")
+            attendees = [user_id]
+        else:
+            if not isinstance(attendee_user_ids, list) or any(
+                isinstance(user_id, bool) or not isinstance(user_id, int)
+                for user_id in attendee_user_ids
+            ):
+                raise TimeTreeError("參加者必須是行事曆成員的 user_id 清單。")
+            member_ids = {
+                member["user_id"]
+                for member in self.list_calendar_members(calendar_id)
+            }
+            if any(user_id not in member_ids for user_id in attendee_user_ids):
+                raise TimeTreeError("參加者必須是此行事曆的有效成員。")
+            attendees = list(dict.fromkeys(attendee_user_ids))
 
         event = {
             "title": title,
@@ -510,7 +548,7 @@ class TimeTreeClient:
             "label_id": label_id,
             "note": note or "",
             "location": location or "",
-            "attendees": [user_id],
+            "attendees": attendees,
             "recurrences": [],
             "alerts": [],
             "attachment": {"virtual_user_attendees": []},

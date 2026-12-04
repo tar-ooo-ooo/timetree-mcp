@@ -51,6 +51,12 @@ def list_event_labels(calendar_id: str) -> str:
 
 
 @mcp.tool()
+def list_calendar_members(calendar_id: str) -> str:
+    """列出指定行事曆的有效成員及內部 user_id；向使用者顯示名稱，不顯示 ID。"""
+    return _json(client.list_calendar_members(calendar_id))
+
+
+@mcp.tool()
 def list_events(
     calendar_id: str,
     start_after: int | None = None,
@@ -83,8 +89,9 @@ def create_event(
     note: str | None = None,
     location: str | None = None,
     url: str | None = None,
+    attendee_user_ids: list[int] | None = None,
 ) -> str:
-    """新增事件並直接寫入；時間用 Unix 毫秒，全天事件用 UTC。呼叫前先列標籤並詢問使用者，傳入其選定的名稱。"""
+    """新增事件並直接寫入；時間用 Unix 毫秒，全天事件用 UTC。先列出標籤與成員，未指定參加者時先詢問，再傳入使用者選擇的 attendee_user_ids。"""
     return _json(
         client.create_event(
             calendar_id,
@@ -98,6 +105,7 @@ def create_event(
             note,
             location,
             url,
+            attendee_user_ids,
         )
     )
 
